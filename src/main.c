@@ -11,10 +11,12 @@
 #include <windows.h>
 #else
 #include <unistd.h>
+#include <sys/types.h>
+#include <sys/socket.h>
+#include <netdb.h>
 #endif
 
 #include <mosquitto.h>
-#include <curl/curl.h>
 #include "fwlib32.h"
 
 #define MACHINE_PORT 8193
@@ -37,6 +39,8 @@ typedef struct {
 typedef struct {
     int actif;
     char url[256];
+    char host[MAX_HOST_LENGTH];
+    char port[16];
     char org[MAX_STR_LENGTH];
     char bucket[MAX_STR_LENGTH];
     char token[256];
@@ -397,6 +401,38 @@ static int charger_configuration_mqtt(MqttBroker brokers[], int capacite)
     return nb_charges;
 }
 
+static void extraire_host_port_url(const char *url, char *host, size_t host_len, char *port, size_t port_len)
+{
+    const char *p = url;
+    if (strncmp(p, "http://", 7) == 0) {
+        p += 7;
+    } else if (strncmp(p, "https://", 8) == 0) {
+        p += 8;
+    }
+
+    const char *slash = strchr(p, '/');
+    const char *fin = slash ? slash : p + strlen(p);
+    const char *deux_points = strchr(p, ':');
+
+    if (deux_points && deux_points < fin) {
+        size_t hlen = (size_t)(deux_points - p);
+        if (hlen >= host_len) hlen = host_len - 1;
+        memcpy(host, p, hlen);
+        host[hlen] = '\0';
+
+        size_t plen = (size_t)(fin - (deux_points + 1));
+        if (plen >= port_len) plen = port_len - 1;
+        memcpy(port, deux_points + 1, plen);
+        port[plen] = '\0';
+    } else {
+        size_t hlen = (size_t)(fin - p);
+        if (hlen >= host_len) hlen = host_len - 1;
+        memcpy(host, p, hlen);
+        host[hlen] = '\0';
+        snprintf(port, port_len, "8086");
+    }
+}
+
 /* Lecture configuration InfluxDB (db.conf) */
 static int charger_configuration_db(InfluxConfig *db)
 {
@@ -447,32 +483,20 @@ static int charger_configuration_db(InfluxConfig *db)
         return -1;
     }
 
+    extraire_host_port_url(db->url, db->host, sizeof(db->host), db->port, sizeof(db->port));
     db->actif = 1;
     log_horodatage();
-    printf("InfluxDB configuré : %s (org=%s, bucket=%s)\n", db->url, db->org, db->bucket);
+    printf("InfluxDB configuré : %s:%s (org=%s, bucket=%s)\n", db->host, db->port, db->org, db->bucket);
     return 0;
-}
-
-static size_t ignorer_reponse_curl(void *ptr, size_t size, size_t nmemb, void *userdata)
-{
-    (void)ptr;
-    (void)userdata;
-    return size * nmemb;
 }
 
 static void envoyer_donnees_influxdb(const InfluxConfig *db, const Machine *mach, const ResultatMachine *res)
 {
     if (!db->actif) return;
 
-    CURL *curl = curl_easy_init();
-    if (!curl) return;
-
+#ifndef _WIN32
     char machine_id[32];
     snprintf(machine_id, sizeof(machine_id), "CNC_%02d", mach->numero);
-
-    char endpoint[512];
-    snprintf(endpoint, sizeof(endpoint), "%s/api/v2/write?org=%s&bucket=%s&precision=s",
-             db->url, db->org, db->bucket);
 
     char payload[1024];
     if (!res->lu) {
@@ -495,34 +519,74 @@ static void envoyer_donnees_influxdb(const InfluxConfig *db, const Machine *mach
                  res->cycle_time_formatted);
     }
 
-    struct curl_slist *headers = NULL;
-    char auth_header[320];
-    snprintf(auth_header, sizeof(auth_header), "Authorization: Token %s", db->token);
-    headers = curl_slist_append(headers, auth_header);
-    headers = curl_slist_append(headers, "Content-Type: text/plain; charset=utf-8");
+    struct addrinfo hints, *res_addr = NULL;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
 
-    curl_easy_setopt(curl, CURLOPT_URL, endpoint);
-    curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
-    curl_easy_setopt(curl, CURLOPT_POSTFIELDS, payload);
-    curl_easy_setopt(curl, CURLOPT_TIMEOUT, 5L);
-    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, ignorer_reponse_curl);
-
-    CURLcode code = curl_easy_perform(curl);
-    if (code != CURLE_OK) {
+    if (getaddrinfo(db->host, db->port, &hints, &res_addr) != 0 || res_addr == NULL) {
         log_horodatage();
-        fprintf(stderr, "InfluxDB : Échec d'envoi pour %s (%s)\n",
-                machine_id, curl_easy_strerror(code));
-    } else {
-        long http_code = 0;
-        curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
-        if (http_code < 200 || http_code >= 300) {
-            log_horodatage();
-            fprintf(stderr, "InfluxDB : Erreur HTTP %ld pour %s\n", http_code, machine_id);
+        fprintf(stderr, "InfluxDB : Impossible de résoudre %s:%s\n", db->host, db->port);
+        return;
+    }
+
+    int sock = socket(res_addr->ai_family, res_addr->ai_socktype, res_addr->ai_protocol);
+    if (sock < 0) {
+        freeaddrinfo(res_addr);
+        return;
+    }
+
+    struct timeval tv = { .tv_sec = 5, .tv_usec = 0 };
+    setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
+    if (connect(sock, res_addr->ai_addr, res_addr->ai_addrlen) < 0) {
+        log_horodatage();
+        fprintf(stderr, "InfluxDB : Échec de connexion à %s:%s\n", db->host, db->port);
+        close(sock);
+        freeaddrinfo(res_addr);
+        return;
+    }
+    freeaddrinfo(res_addr);
+
+    char requete[2048];
+    int req_len = snprintf(requete, sizeof(requete),
+                           "POST /api/v2/write?org=%s&bucket=%s&precision=s HTTP/1.1\r\n"
+                           "Host: %s:%s\r\n"
+                           "Authorization: Token %s\r\n"
+                           "Content-Type: text/plain; charset=utf-8\r\n"
+                           "Content-Length: %zu\r\n"
+                           "Connection: close\r\n\r\n%s",
+                           db->org, db->bucket, db->host, db->port, db->token,
+                           strlen(payload), payload);
+
+    if (req_len > 0 && req_len < (int)sizeof(requete)) {
+        ssize_t total_envoye = 0;
+        while (total_envoye < req_len) {
+            ssize_t n = send(sock, requete + total_envoye, (size_t)(req_len - total_envoye), 0);
+            if (n <= 0) break;
+            total_envoye += n;
+        }
+
+        char reponse[256];
+        ssize_t recu = recv(sock, reponse, sizeof(reponse) - 1, 0);
+        if (recu > 0) {
+            reponse[recu] = '\0';
+            int http_code = 0;
+            if (sscanf(reponse, "HTTP/%*d.%*d %d", &http_code) == 1) {
+                if (http_code < 200 || http_code >= 300) {
+                    log_horodatage();
+                    fprintf(stderr, "InfluxDB : Erreur HTTP %d pour %s\n", http_code, machine_id);
+                }
+            }
         }
     }
 
-    curl_slist_free_all(headers);
-    curl_easy_cleanup(curl);
+    close(sock);
+#else
+    (void)mach;
+    (void)res;
+#endif
 }
 
 static void initialiser_mqtt(MqttBroker brokers[], int nb_brokers)
@@ -699,16 +763,12 @@ int main(void)
     if (mqtt_actif) {
         initialiser_mqtt(brokers, MAX_MQTT_BROKERS);
     }
-    if (db_actif) {
-        curl_global_init(CURL_GLOBAL_DEFAULT);
-    }
 
 #ifndef _WIN32
     if (cnc_startupprocess(0, "focas.log") != EW_OK) {
         log_horodatage();
         fprintf(stderr, "FOCAS : Impossible d'initialiser le processus (focas.log)\n");
         if (mqtt_actif) fermer_mqtt(brokers, MAX_MQTT_BROKERS);
-        if (db_actif) curl_global_cleanup();
         return EXIT_FAILURE;
     }
 #endif
@@ -800,9 +860,6 @@ int main(void)
 
     if (mqtt_actif) {
         fermer_mqtt(brokers, MAX_MQTT_BROKERS);
-    }
-    if (db_actif) {
-        curl_global_cleanup();
     }
     return EXIT_SUCCESS;
 }
