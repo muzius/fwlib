@@ -14,18 +14,34 @@
 #endif
 
 #include <mosquitto.h>
+#include <curl/curl.h>
 #include "fwlib32.h"
 
 #define MACHINE_PORT 8193
 #define MAX_MACHINES 100
 #define MAX_MQTT_BROKERS 3
+#define CONFIG_FOCAS_COMM_FILE "/config/focas-comm.conf"
 #define CONFIG_CNC_FILE "/config/liste-cnc.conf"
 #define CONFIG_MQTT_FILE "/config/mqtt.conf"
+#define CONFIG_DB_FILE "/config/db.conf"
 #define MAX_LINE_LENGTH 256
 #define MAX_HOST_LENGTH 64
 #define MAX_STR_LENGTH 128
 
 static volatile sig_atomic_t continuer = 1;
+
+typedef struct {
+    int cycletime;
+} FocasCommConfig;
+
+typedef struct {
+    int actif;
+    char url[256];
+    char org[MAX_STR_LENGTH];
+    char bucket[MAX_STR_LENGTH];
+    char token[256];
+    char measurement[MAX_STR_LENGTH];
+} InfluxConfig;
 
 typedef struct {
     int actif;
@@ -72,9 +88,9 @@ static void gerer_signal_arret(int signal_recu)
     continuer = 0;
 }
 
-static void attendre_60_secondes(void)
+static void attendre_secondes(int secondes)
 {
-    for (int i = 0; i < 60 && continuer; ++i) {
+    for (int i = 0; i < secondes && continuer; ++i) {
 #ifdef _WIN32
         Sleep(1000);
 #else
@@ -84,15 +100,72 @@ static void attendre_60_secondes(void)
     }
 }
 
+static void trim_chaine(char *str)
+{
+    if (!str || *str == '\0') return;
+    char *debut = str;
+    while (isspace((unsigned char)*debut)) ++debut;
+    if (debut != str) {
+        memmove(str, debut, strlen(debut) + 1);
+    }
+    size_t len = strlen(str);
+    while (len > 0 && isspace((unsigned char)str[len - 1])) {
+        str[--len] = '\0';
+    }
+}
+
+/* Lecture configuration focas-comm.conf */
+static int charger_configuration_focas_comm(FocasCommConfig *cfg)
+{
+    FILE *fichier = fopen(CONFIG_FOCAS_COMM_FILE, "r");
+    if (fichier == NULL) {
+        log_horodatage();
+        fprintf(stderr, "Erreur : %s introuvable (%s). Arrêt du programme.\n",
+                CONFIG_FOCAS_COMM_FILE, strerror(errno));
+        return -1;
+    }
+
+    cfg->cycletime = -1;
+    char ligne[MAX_LINE_LENGTH];
+
+    while (fgets(ligne, sizeof(ligne), fichier) != NULL) {
+        char *comment = strchr(ligne, '#');
+        if (comment != NULL) *comment = '\0';
+
+        char *p = ligne;
+        while (isspace((unsigned char)*p)) ++p;
+        if (*p == '\0') continue;
+
+        char cle[64], valeur[128];
+        if (sscanf(p, "%63[^= \t] = %127[^\r\n]", cle, valeur) == 2 ||
+            sscanf(p, "%63[^= \t]=%127[^\r\n]", cle, valeur) == 2) {
+            trim_chaine(cle);
+            trim_chaine(valeur);
+
+            if (strcmp(cle, "cycletime") == 0) {
+                cfg->cycletime = atoi(valeur);
+            }
+            /* Emplacement prévu pour de futurs paramètres */
+        }
+    }
+
+    fclose(fichier);
+
+    if (cfg->cycletime <= 0) {
+        log_horodatage();
+        fprintf(stderr, "Erreur : Paramètre 'cycletime' manquant ou invalide dans %s. Arrêt du programme.\n",
+                CONFIG_FOCAS_COMM_FILE);
+        return -1;
+    }
+
+    log_horodatage();
+    printf("Configuration focas-comm.conf chargée : cycletime = %d s\n", cfg->cycletime);
+    return 0;
+}
+
 /* Lecture robuste compatible 32 bits et 64 bits d'un paramètre 32-bit Fanuc */
 static int32_t lire_param_int32(unsigned short handle, short num_param)
 {
-    /*
-     * En protocole FOCAS pour un paramètre de type "long" (4 octets) :
-     * Header = datano (2 octets) + type (2 octets) = 4 octets
-     * Data   = valeur (4 octets)
-     * Longueur transmise au contrôleur = 4 + 4 = 8 octets
-     */
     uint8_t buffer[64];
     memset(buffer, 0, sizeof(buffer));
 
@@ -100,10 +173,6 @@ static int32_t lire_param_int32(unsigned short handle, short num_param)
     short ret = cnc_rdparam(handle, num_param, 0, length, (IODBPSD *)buffer);
 
     if (ret == EW_OK) {
-        /*
-         * La valeur utile est située après les 4 octets d'en-tête (datano et type).
-         * On copie exactement 4 octets vers un int32_t pour éviter tout écrasement 64 bits.
-         */
         int32_t val = 0;
         memcpy(&val, buffer + 4, sizeof(int32_t));
         return val;
@@ -213,10 +282,8 @@ static int charger_configuration_cnc(Machine machines[], int capacite)
 
     char ligne[MAX_LINE_LENGTH];
     int nombre = 0;
-    int numero_ligne = 0;
 
     while (fgets(ligne, sizeof(ligne), fichier) != NULL) {
-        ++numero_ligne;
         char *p = ligne;
         while (isspace((unsigned char)*p)) ++p;
         if (*p == '\0' || *p == '#' || *p == '\n') continue;
@@ -270,8 +337,7 @@ static int charger_configuration_mqtt(MqttBroker brokers[], int capacite)
     FILE *fichier = fopen(CONFIG_MQTT_FILE, "r");
     if (fichier == NULL) {
         log_horodatage();
-        fprintf(stderr, "Erreur : Impossible d'ouvrir %s : %s\n",
-                CONFIG_MQTT_FILE, strerror(errno));
+        printf("%s pas trouvé, fonction MQTT désactivée.\n", CONFIG_MQTT_FILE);
         return -1;
     }
 
@@ -310,25 +376,18 @@ static int charger_configuration_mqtt(MqttBroker brokers[], int capacite)
             char cle[64], valeur[128];
             if (sscanf(p, "%63[^= \t] = %127[^\r\n]", cle, valeur) == 2 ||
                 sscanf(p, "%63[^= \t]=%127[^\r\n]", cle, valeur) == 2) {
-                // Trim valeur
-                char *v = valeur;
-                while (isspace((unsigned char)*v)) ++v;
-                char *fin = v + strlen(v) - 1;
-                while (fin > v && isspace((unsigned char)*fin)) {
-                    *fin = '\0';
-                    --fin;
-                }
+                trim_chaine(valeur);
 
                 if (strcmp(cle, "host") == 0) {
-                    strncpy(brokers[index_courant].host, v, sizeof(brokers[index_courant].host) - 1);
+                    strncpy(brokers[index_courant].host, valeur, sizeof(brokers[index_courant].host) - 1);
                 } else if (strcmp(cle, "port") == 0) {
-                    brokers[index_courant].port = atoi(v);
+                    brokers[index_courant].port = atoi(valeur);
                 } else if (strcmp(cle, "username") == 0) {
-                    strncpy(brokers[index_courant].username, v, sizeof(brokers[index_courant].username) - 1);
+                    strncpy(brokers[index_courant].username, valeur, sizeof(brokers[index_courant].username) - 1);
                 } else if (strcmp(cle, "password") == 0) {
-                    strncpy(brokers[index_courant].password, v, sizeof(brokers[index_courant].password) - 1);
+                    strncpy(brokers[index_courant].password, valeur, sizeof(brokers[index_courant].password) - 1);
                 } else if (strcmp(cle, "topic_prefix") == 0) {
-                    strncpy(brokers[index_courant].topic_prefix, v, sizeof(brokers[index_courant].topic_prefix) - 1);
+                    strncpy(brokers[index_courant].topic_prefix, valeur, sizeof(brokers[index_courant].topic_prefix) - 1);
                 }
             }
         }
@@ -336,6 +395,134 @@ static int charger_configuration_mqtt(MqttBroker brokers[], int capacite)
 
     fclose(fichier);
     return nb_charges;
+}
+
+/* Lecture configuration InfluxDB (db.conf) */
+static int charger_configuration_db(InfluxConfig *db)
+{
+    memset(db, 0, sizeof(*db));
+    strncpy(db->measurement, "cnc_status", sizeof(db->measurement) - 1);
+
+    FILE *fichier = fopen(CONFIG_DB_FILE, "r");
+    if (fichier == NULL) {
+        log_horodatage();
+        printf("%s pas trouvé, fonction InfluxDB désactivée.\n", CONFIG_DB_FILE);
+        return -1;
+    }
+
+    char ligne[MAX_LINE_LENGTH];
+    while (fgets(ligne, sizeof(ligne), fichier) != NULL) {
+        char *comment = strchr(ligne, '#');
+        if (comment != NULL) *comment = '\0';
+
+        char *p = ligne;
+        while (isspace((unsigned char)*p)) ++p;
+        if (*p == '\0') continue;
+
+        char cle[64], valeur[256];
+        if (sscanf(p, "%63[^= \t] = %255[^\r\n]", cle, valeur) == 2 ||
+            sscanf(p, "%63[^= \t]=%255[^\r\n]", cle, valeur) == 2) {
+            trim_chaine(cle);
+            trim_chaine(valeur);
+
+            if (strcmp(cle, "url") == 0) {
+                strncpy(db->url, valeur, sizeof(db->url) - 1);
+            } else if (strcmp(cle, "org") == 0) {
+                strncpy(db->org, valeur, sizeof(db->org) - 1);
+            } else if (strcmp(cle, "bucket") == 0) {
+                strncpy(db->bucket, valeur, sizeof(db->bucket) - 1);
+            } else if (strcmp(cle, "token") == 0) {
+                strncpy(db->token, valeur, sizeof(db->token) - 1);
+            } else if (strcmp(cle, "measurement") == 0) {
+                strncpy(db->measurement, valeur, sizeof(db->measurement) - 1);
+            }
+        }
+    }
+
+    fclose(fichier);
+
+    if (db->url[0] == '\0' || db->org[0] == '\0' || db->bucket[0] == '\0' || db->token[0] == '\0') {
+        log_horodatage();
+        fprintf(stderr, "Erreur : Paramètres InfluxDB incomplets dans %s.\n", CONFIG_DB_FILE);
+        return -1;
+    }
+
+    db->actif = 1;
+    log_horodatage();
+    printf("InfluxDB configuré : %s (org=%s, bucket=%s)\n", db->url, db->org, db->bucket);
+    return 0;
+}
+
+static size_t ignorer_reponse_curl(void *ptr, size_t size, size_t nmemb, void *userdata)
+{
+    (void)ptr;
+    (void)userdata;
+    return size * nmemb;
+}
+
+static void envoyer_donnees_influxdb(const InfluxConfig *db, const Machine *mach, const ResultatMachine *res)
+{
+    if (!db->actif) return;
+
+    CURL *curl = curl_easy_init();
+    if (!curl) return;
+
+    char machine_id[32];
+    snprintf(machine_id, sizeof(machine_id), "CNC_%02d", mach->numero);
+
+    char endpoint[512];
+    snprintf(endpoint, sizeof(endpoint), "%s/api/v2/write?org=%s&bucket=%s&precision=s",
+             db->url, db->org, db->bucket);
+
+    char payload[1024];
+    if (!res->lu) {
+        snprintf(payload, sizeof(payload),
+                 "%s,machine=%s,ip=%s online=false",
+                 db->measurement, machine_id, mach->host);
+    } else {
+        snprintf(payload, sizeof(payload),
+                 "%s,machine=%s,ip=%s online=true,run=%di,run_label=\"%s\","
+                 "alarm=%di,alarm_label=\"%s\",aut=%di,aut_label=\"%s\","
+                 "edit=%di,mstb=%di,emergency=%di,emergency_label=\"%s\","
+                 "part_count=%di,cycle_time_sec=%di,cycle_time_formatted=\"%s\"",
+                 db->measurement, machine_id, mach->host,
+                 (int)res->status.run, libelle_run(res->status.run),
+                 (int)res->status.alarm, libelle_alarm(res->status.alarm),
+                 (int)res->status.aut, libelle_aut(res->status.aut),
+                 (int)res->status.edit, (int)res->status.mstb,
+                 (int)res->status.emergency, libelle_emergency(res->status.emergency),
+                 (int)res->part_count, (int)res->cycle_time_sec,
+                 res->cycle_time_formatted);
+    }
+
+    struct curl_slist *headers = NULL;
+    char auth_header[320];
+    snprintf(auth_header, sizeof(auth_header), "Authorization: Token %s", db->token);
+    headers = curl_slist_append(headers, auth_header);
+    headers = curl_slist_append(headers, "Content-Type: text/plain; charset=utf-8");
+
+    curl_easy_setopt(curl, CURLOPT_URL, endpoint);
+    curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
+    curl_easy_setopt(curl, CURLOPT_POSTFIELDS, payload);
+    curl_easy_setopt(curl, CURLOPT_TIMEOUT, 5L);
+    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, ignorer_reponse_curl);
+
+    CURLcode code = curl_easy_perform(curl);
+    if (code != CURLE_OK) {
+        log_horodatage();
+        fprintf(stderr, "InfluxDB : Échec d'envoi pour %s (%s)\n",
+                machine_id, curl_easy_strerror(code));
+    } else {
+        long http_code = 0;
+        curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
+        if (http_code < 200 || http_code >= 300) {
+            log_horodatage();
+            fprintf(stderr, "InfluxDB : Erreur HTTP %ld pour %s\n", http_code, machine_id);
+        }
+    }
+
+    curl_slist_free_all(headers);
+    curl_easy_cleanup(curl);
 }
 
 static void initialiser_mqtt(MqttBroker brokers[], int nb_brokers)
@@ -475,14 +662,22 @@ static void publier_arborescence_mqtt(MqttBroker brokers[], int nb_brokers,
 
 int main(void)
 {
+    FocasCommConfig focas_cfg = {0};
     Machine machines[MAX_MACHINES] = {0};
     MqttBroker brokers[MAX_MQTT_BROKERS] = {0};
+    InfluxConfig influx_cfg = {0};
 
     signal(SIGINT, gerer_signal_arret);
 #ifndef _WIN32
     signal(SIGTERM, gerer_signal_arret);
 #endif
 
+    /* 1. Lecture obligatoire de focas-comm.conf */
+    if (charger_configuration_focas_comm(&focas_cfg) != 0) {
+        return EXIT_FAILURE;
+    }
+
+    /* 2. Lecture de liste-cnc.conf */
     int nombre_machines = charger_configuration_cnc(machines, MAX_MACHINES);
     if (nombre_machines <= 0) {
         log_horodatage();
@@ -490,13 +685,30 @@ int main(void)
         return EXIT_FAILURE;
     }
 
-    charger_configuration_mqtt(brokers, MAX_MQTT_BROKERS);
-    initialiser_mqtt(brokers, MAX_MQTT_BROKERS);
+    /* 3. Vérification de mqtt.conf et db.conf */
+    int mqtt_actif = (charger_configuration_mqtt(brokers, MAX_MQTT_BROKERS) > 0);
+    int db_actif = (charger_configuration_db(&influx_cfg) == 0);
+
+    if (!mqtt_actif && !db_actif) {
+        log_horodatage();
+        fprintf(stderr, "Erreur : Ni %s ni %s n'est disponible ou valide. Arrêt du programme.\n",
+                CONFIG_MQTT_FILE, CONFIG_DB_FILE);
+        return EXIT_FAILURE;
+    }
+
+    if (mqtt_actif) {
+        initialiser_mqtt(brokers, MAX_MQTT_BROKERS);
+    }
+    if (db_actif) {
+        curl_global_init(CURL_GLOBAL_DEFAULT);
+    }
 
 #ifndef _WIN32
     if (cnc_startupprocess(0, "focas.log") != EW_OK) {
         log_horodatage();
         fprintf(stderr, "FOCAS : Impossible d'initialiser le processus (focas.log)\n");
+        if (mqtt_actif) fermer_mqtt(brokers, MAX_MQTT_BROKERS);
+        if (db_actif) curl_global_cleanup();
         return EXIT_FAILURE;
     }
 #endif
@@ -521,7 +733,9 @@ int main(void)
 
     /* Boucle principale */
     while (continuer) {
-        verifier_reconnexion_mqtt(brokers, MAX_MQTT_BROKERS);
+        if (mqtt_actif) {
+            verifier_reconnexion_mqtt(brokers, MAX_MQTT_BROKERS);
+        }
         memset(resultats, 0, sizeof(resultats));
 
         for (int i = 0; i < nombre_machines && continuer; ++i) {
@@ -554,14 +768,19 @@ int main(void)
                 }
             }
 
-            publier_arborescence_mqtt(brokers, MAX_MQTT_BROKERS, &machines[i], &resultats[i]);
+            if (mqtt_actif) {
+                publier_arborescence_mqtt(brokers, MAX_MQTT_BROKERS, &machines[i], &resultats[i]);
+            }
+            if (db_actif) {
+                envoyer_donnees_influxdb(&influx_cfg, &machines[i], &resultats[i]);
+            }
         }
 
         fflush(stdout);
         fflush(stderr);
 
         if (continuer) {
-            attendre_60_secondes();
+            attendre_secondes(focas_cfg.cycletime);
         }
     }
 
@@ -579,6 +798,11 @@ int main(void)
     cnc_exitprocess();
 #endif
 
-    fermer_mqtt(brokers, MAX_MQTT_BROKERS);
+    if (mqtt_actif) {
+        fermer_mqtt(brokers, MAX_MQTT_BROKERS);
+    }
+    if (db_actif) {
+        curl_global_cleanup();
+    }
     return EXIT_SUCCESS;
 }
