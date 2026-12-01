@@ -490,6 +490,84 @@ static int charger_configuration_db(InfluxConfig *db)
     return 0;
 }
 
+/* Test de connexion initial à InfluxDB avant de démarrer les machines */
+static int tester_connexion_influxdb(const InfluxConfig *db)
+{
+    if (!db->actif) return -1;
+
+#ifndef _WIN32
+    struct addrinfo hints, *res_addr = NULL;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+
+    if (getaddrinfo(db->host, db->port, &hints, &res_addr) != 0 || res_addr == NULL) {
+        log_horodatage();
+        fprintf(stderr, "InfluxDB : Impossible de résoudre %s:%s\n", db->host, db->port);
+        return -1;
+    }
+
+    int sock = socket(res_addr->ai_family, res_addr->ai_socktype, res_addr->ai_protocol);
+    if (sock < 0) {
+        freeaddrinfo(res_addr);
+        return -1;
+    }
+
+    struct timeval tv = { .tv_sec = 5, .tv_usec = 0 };
+    setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
+    if (connect(sock, res_addr->ai_addr, res_addr->ai_addrlen) < 0) {
+        log_horodatage();
+        fprintf(stderr, "InfluxDB : Échec de connexion à %s:%s (%s)\n",
+                db->host, db->port, strerror(errno));
+        close(sock);
+        freeaddrinfo(res_addr);
+        return -1;
+    }
+    freeaddrinfo(res_addr);
+
+    char requete[256];
+    int req_len = snprintf(requete, sizeof(requete),
+                           "GET /health HTTP/1.1\r\n"
+                           "Host: %s:%s\r\n"
+                           "Connection: close\r\n\r\n",
+                           db->host, db->port);
+
+    if (send(sock, requete, (size_t)req_len, 0) <= 0) {
+        log_horodatage();
+        fprintf(stderr, "InfluxDB : Échec d'envoi du test /health à %s:%s\n", db->host, db->port);
+        close(sock);
+        return -1;
+    }
+
+    char reponse[256];
+    ssize_t recu = recv(sock, reponse, sizeof(reponse) - 1, 0);
+    close(sock);
+
+    if (recu <= 0) {
+        log_horodatage();
+        fprintf(stderr, "InfluxDB : Aucune réponse de %s:%s\n", db->host, db->port);
+        return -1;
+    }
+
+    reponse[recu] = '\0';
+    int http_code = 0;
+    if (sscanf(reponse, "HTTP/%*d.%*d %d", &http_code) == 1 && http_code >= 200 && http_code < 300) {
+        log_horodatage();
+        printf("InfluxDB : Connecté avec succès à %s:%s\n", db->host, db->port);
+        return 0;
+    }
+
+    log_horodatage();
+    fprintf(stderr, "InfluxDB : Réponse invalide (HTTP %d) lors du test sur %s:%s\n",
+            http_code, db->host, db->port);
+    return -1;
+#else
+    return 0;
+#endif
+}
+
 static void envoyer_donnees_influxdb(const InfluxConfig *db, const Machine *mach, const ResultatMachine *res)
 {
     if (!db->actif) return;
@@ -589,8 +667,9 @@ static void envoyer_donnees_influxdb(const InfluxConfig *db, const Machine *mach
 #endif
 }
 
-static void initialiser_mqtt(MqttBroker brokers[], int nb_brokers)
+static int initialiser_mqtt(MqttBroker brokers[], int nb_brokers)
 {
+    int nb_connectes = 0;
     mosquitto_lib_init();
 
     for (int i = 0; i < nb_brokers; ++i) {
@@ -615,6 +694,7 @@ static void initialiser_mqtt(MqttBroker brokers[], int nb_brokers)
         if (code == MOSQ_ERR_SUCCESS) {
             brokers[i].connecte = 1;
             mosquitto_loop_start(brokers[i].mosq);
+            nb_connectes++;
             log_horodatage();
             printf("MQTT_%d : Connecté au broker %s:%d\n", i + 1, brokers[i].host, brokers[i].port);
         } else {
@@ -624,6 +704,8 @@ static void initialiser_mqtt(MqttBroker brokers[], int nb_brokers)
                     i + 1, brokers[i].host, brokers[i].port, code);
         }
     }
+
+    return nb_connectes;
 }
 
 static void verifier_reconnexion_mqtt(MqttBroker brokers[], int nb_brokers)
@@ -760,8 +842,22 @@ int main(void)
         return EXIT_FAILURE;
     }
 
+    /* 4. Connexion obligatoire à au moins InfluxDB ou MQTT avant les machines */
+    int mqtt_connectes = 0;
+    int influx_connecte = 0;
+
     if (mqtt_actif) {
-        initialiser_mqtt(brokers, MAX_MQTT_BROKERS);
+        mqtt_connectes = initialiser_mqtt(brokers, MAX_MQTT_BROKERS);
+    }
+    if (db_actif) {
+        influx_connecte = (tester_connexion_influxdb(&influx_cfg) == 0);
+    }
+
+    if (mqtt_connectes == 0 && !influx_connecte) {
+        log_horodatage();
+        fprintf(stderr, "Erreur : Impossible de se connecter à InfluxDB ou à MQTT. Arrêt du programme.\n");
+        if (mqtt_actif) fermer_mqtt(brokers, MAX_MQTT_BROKERS);
+        return EXIT_FAILURE;
     }
 
 #ifndef _WIN32
@@ -773,7 +869,7 @@ int main(void)
     }
 #endif
 
-    /* Connexions initiales FOCAS */
+    /* 5. Connexions initiales FOCAS */
     for (int i = 0; i < nombre_machines; ++i) {
         int code = cnc_allclibhndl3(machines[i].host, MACHINE_PORT, 10, &machines[i].handle);
         if (code == EW_OK) {
@@ -791,7 +887,7 @@ int main(void)
 
     ResultatMachine resultats[MAX_MACHINES];
 
-    /* Boucle principale */
+    /* 6. Boucle principale */
     while (continuer) {
         if (mqtt_actif) {
             verifier_reconnexion_mqtt(brokers, MAX_MQTT_BROKERS);
